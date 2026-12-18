@@ -21,6 +21,9 @@ env:
   SOURCE_COMMIT: ec9ef10efc65da1e6d1de4e2c043c0e13d08eed8
   DEVICE_PATCH_REPO: https://github.com/liuyi-htu/Netcore-N30-Pro-patch-for-OpenWrt.git
   DEVICE_PATCH_COMMIT: f8be85f26ce88f435389a112d9196a8159503ff2
+  OAF_REPO: https://github.com/destan19/OpenAppFilter.git
+  OAF_COMMIT: 282ea051b10a4c0ffc67037d631793b655c50b9d
+  KERNEL_ABI_HASH: 77608b33f4513adf02dbc2cd19eec055
   TZ: Asia/Shanghai
 
 jobs:
@@ -65,8 +68,13 @@ jobs:
           git -C openwrt checkout "$SOURCE_COMMIT"
           git clone --filter=blob:none "$DEVICE_PATCH_REPO" n30pro-patch
           git -C n30pro-patch checkout "$DEVICE_PATCH_COMMIT"
+          git clone --filter=blob:none "$OAF_REPO" open-app-filter-source
+          git -C open-app-filter-source checkout "$OAF_COMMIT"
+          rm -rf openwrt/package/OpenAppFilter
+          mv open-app-filter-source openwrt/package/OpenAppFilter
           printf 'Source: '; git -C openwrt rev-parse HEAD
           printf 'Device patch: '; git -C n30pro-patch rev-parse HEAD
+          printf 'OpenAppFilter: '; git -C openwrt/package/OpenAppFilter rev-parse HEAD
 
       - name: Apply N30 Pro support and proprietary mt_wifi adaptation
         working-directory: openwrt
@@ -124,6 +132,10 @@ jobs:
           require_config 'CONFIG_PACKAGE_luci-theme-argon'
           require_config 'CONFIG_PACKAGE_luci-app-argon-config'
           require_config 'CONFIG_PACKAGE_tailscale'
+          require_config 'CONFIG_PACKAGE_luci-app-oaf'
+          require_config 'CONFIG_PACKAGE_appfilter'
+          require_config 'CONFIG_PACKAGE_kmod-oaf'
+          grep -E 'PACKAGE_(luci-app-oaf|appfilter|kmod-oaf)=' .config
           grep -E 'DEVICE_netcore_n30-pro|PACKAGE_kmod-mt_wifi=|PACKAGE_luci-app-(store|openclash|turboacc-mtk|samba4|ttyd|nlbwmon|upnp|filemanager)=|PACKAGE_tailscale=' .config
 
       - name: Optional tmate debugging
@@ -148,7 +160,21 @@ jobs:
 
       - name: Build firmware
         working-directory: openwrt
-        run: make -j"$(nproc)" || make -j1 V=s
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build-parallel.log" || \
+            make -j1 V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-serial.log"
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: netcore-n30pro-build-logs-${{ github.run_id }}
+          path: |
+            build-parallel.log
+            build-serial.log
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Collect and inspect firmware
         run: |
@@ -157,6 +183,47 @@ jobs:
           find "$out" -maxdepth 1 -type f \
             \( -name '*netcore_n30-pro*' -o -name 'sha256sums' -o -name 'profiles.json' \) \
             -exec cp -v {} firmware/ \;
+          mapfile -t oaf_ipks < <(find openwrt/bin -type f \( \
+            -name 'kmod-oaf_*.ipk' -o -name 'appfilter_*.ipk' -o \
+            -name 'luci-app-oaf_*.ipk' -o -name 'luci-i18n-oaf-zh-cn_*.ipk' \) -print | sort)
+          for package in kmod-oaf appfilter luci-app-oaf; do
+            if ! printf '%s\n' "${oaf_ipks[@]}" | grep -q "/${package}_"; then
+              echo "Missing required OAF package: $package" >&2
+              exit 1
+            fi
+          done
+          if ! printf '%s\n' "${oaf_ipks[@]}" | grep -q '/luci-i18n-oaf-zh-cn_'; then
+            echo 'OAF Chinese translation package was not produced by this source revision.'
+          fi
+          for ipk in "${oaf_ipks[@]}"; do
+            cp -v "$ipk" firmware/
+          done
+          echo 'OAF package metadata:'
+          for ipk in firmware/kmod-oaf_*.ipk firmware/appfilter_*.ipk firmware/luci-app-oaf_*.ipk firmware/luci-i18n-oaf-zh-cn_*.ipk; do
+            [ -f "$ipk" ] || continue
+            control_member=$(ar t "$ipk" | grep '^control\.tar\.' | head -n1)
+            control=$(mktemp)
+            ar p "$ipk" "$control_member" > "$control"
+            case "$control_member" in
+              *.gz) control_text=$(tar -xOzf "$control" ./control/control 2>/dev/null || tar -xOzf "$control" ./control 2>/dev/null) ;;
+              *.xz) control_text=$(tar -xOJf "$control" ./control/control 2>/dev/null || tar -xOJf "$control" ./control 2>/dev/null) ;;
+              *.zst) control_text=$(tar --zstd -xOf "$control" ./control/control 2>/dev/null || tar --zstd -xOf "$control" ./control 2>/dev/null) ;;
+            esac
+            printf '%s\n' "$control_text" | awk -v file="$(basename "$ipk")" -v kernel_abi="$KERNEL_ABI_HASH" '
+              BEGIN { print "FILE=" file }
+              /^Package:|^Version:|^Architecture:|^Depends:/ { print }
+              END { print "KERNEL_ABI_EXPECTED=" kernel_abi }'
+            case "$(basename "$ipk")" in
+              kmod-oaf_*)
+                if ! printf '%s\n' "$control_text" | grep -q "$KERNEL_ABI_HASH"; then
+                  echo "kmod-oaf does not declare the expected kernel ABI hash $KERNEL_ABI_HASH" >&2
+                  exit 1
+                fi
+                ;;
+            esac
+            sha256sum "$ipk"
+            rm -f "$control"
+          done
           find firmware -maxdepth 1 -type f -print -exec file {} \;
           test -n "$(find firmware -maxdepth 1 -type f -name '*netcore_n30-pro*squashfs-sysupgrade.bin' -print -quit)"
           # OpenWrt already generates the authoritative `sha256sums` file.

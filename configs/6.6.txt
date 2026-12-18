@@ -44,6 +44,9 @@ CONFIG_PACKAGE_kmod-mediatek_hnat=y
 CONFIG_PACKAGE_kmod-mtk_wed=y
 CONFIG_PACKAGE_kmod-warp=y
 
+# OpenAppFilter (OAF): luci-app-oaf selects appfilter and kmod-oaf.
+CONFIG_PACKAGE_luci-app-oaf=y
+
 CONFIG_PACKAGE_luci-app-ttyd=y
 CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=y
 CONFIG_PACKAGE_ttyd=y
@@ -86,6 +89,4 @@ CONFIG_PACKAGE_kmod-mtd-rw=y
 # CONFIG_PACKAGE_luci-app-daed is not set
 # CONFIG_PACKAGE_luci-app-easytier is not set
 # CONFIG_PACKAGE_luci-app-openlist2 is not set
-# CONFIG_PACKAGE_luci-app-oaf is not set
 # CONFIG_PACKAGE_luci-app-zerotier is not set
-
